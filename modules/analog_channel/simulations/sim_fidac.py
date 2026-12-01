@@ -3,14 +3,17 @@ sim_fidac.py
 
 Pruebas del modelo del FI-DAC (fidac.py), en punto flotante.
 
-1. Respuesta de cada sub-DAC: un 1 en la muestra m de la banda tiene que salir
+1. Impulso en el TI-DAC: un 1 en la muestra m de la banda tiene que salir
    solo por el sub-DAC m % 8, en su turno y filtrado con su ancho de banda.
-2. Efecto del ancho de banda: el pulso de un sub-DAC con B nominal y con ±15 %.
-3. Enviado vs convertido: las muestras de una banda y la salida del TI-DAC,
+2. Impulso en el FI-DAC: un 1 en x[m] tiene que salir solo por el sub-DAC que
+   lo convierte. Si se cambia el ancho de banda de los otros 15 sub-DACs, la
+   salida no cambia; si se cambia el de ese, sí.
+3. Efecto del ancho de banda: el pulso de un sub-DAC con B nominal y con ±15 %.
+4. Enviado vs convertido: las muestras de una banda y la salida del TI-DAC,
    con los sub-DACs iguales y con desajuste.
-4. Orden 2 vs orden 4: cómo cambia la salida y cuántos taps hacen falta con
-   ±15 % de ancho de banda, midiendo la cadena completa (fidac + cal_adc).
-5. Offset: con entrada nula, la salida es el patrón de los offsets, que se
+5. Orden 2 vs orden 4: cómo cambia la salida y cuántos taps hacen falta con
+   ±15 % de ancho de banda, midiendo la cadena completa a 72 GS/s.
+6. Offset: con entrada nula, la salida es el patrón de los offsets, que se
    repite cada 8 turnos y en frecuencia cae en múltiplos de 4.5 GHz.
 
 Uso:
@@ -23,7 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
 import numpy as np
 import matplotlib.pyplot as plt
 from scipy import signal
-from fidac import tidac, fidac, cal_adc, sortear_anchos_de_banda, sortear_offsets  # type: ignore
+from fidac import tidac, fidac, submuestrear, sortear_anchos_de_banda, sortear_offsets  # type: ignore
 from fidac import FS_FINO, N_BANDAS, OS, N_SUB  # type: ignore
 
 B = 18.75e9                       # ancho de banda nominal de los sub-DACs
@@ -61,12 +64,12 @@ def taps_necesarios(resp):
 
 def respuesta_cadena(m, B_sub, orden):
     """
-    Pasa un 1 por todo el FI-DAC en la muestra m y devuelve lo que ve el ADC
-    de calibración, desde el turno en que se convierte esa muestra.
+    Pasa un 1 por todo el FI-DAC en la muestra m y devuelve la salida a
+    72 GS/s, desde el turno en que se convierte esa muestra.
     """
     x = np.zeros(64)
     x[m] = 1
-    r = cal_adc(fidac(x, B_sub, B_sub, orden))
+    r = submuestrear(fidac(x, B_sub, B_sub, orden))
 
     # Las dos bandas convierten a la vez: la muestra impar (banda alta) arranca
     # en el mismo turno que la par anterior, así que se cuenta desde ahí.
@@ -74,8 +77,8 @@ def respuesta_cadena(m, B_sub, orden):
     return r[arranque:]
 
 
-def prueba_1_respuesta_sub_dacs():
-    print("\n=== 1. Respuesta de cada sub-DAC a un 1 ===")
+def prueba_1_impulso_tidac():
+    print("\n=== 1. Impulso en el TI-DAC: cada sub-DAC responde en su turno ===")
     plt.figure()
 
     for m in range(N_SUB):
@@ -100,8 +103,48 @@ def prueba_1_respuesta_sub_dacs():
     plt.grid(True)
 
 
-def prueba_2_ancho_de_banda():
-    print("\n=== 2. Efecto del ancho de banda en el pulso de un sub-DAC ===")
+def prueba_2_impulso_fidac():
+    print("\n=== 2. Impulso en el FI-DAC: la salida viene solo del sub-DAC que lo convierte ===")
+    # Sin offset: con offset, todos los sub-DACs dan salida aunque no les llegue señal
+    B_sub = {"baja": sortear_anchos_de_banda(B, DESAJUSTE, semilla=5),
+             "alta": sortear_anchos_de_banda(B, DESAJUSTE, semilla=6)}
+    plt.figure()
+
+    for m in range(N_BANDAS * N_SUB):
+        # La muestra m va a la banda baja si es par y a la alta si es impar.
+        # Dentro de la banda la convierte el sub-DAC (m // 2) % 8.
+        banda = "baja" if m % 2 == 0 else "alta"
+        i = (m // 2) % N_SUB
+
+        x = np.zeros(64)
+        x[m] = 1
+        y = fidac(x, B_sub["baja"], B_sub["alta"], ORDEN)
+
+        # Si cambio el ancho de banda de todos los demás sub-DACs, la salida no cambia
+        otros = {"baja": B_sub["baja"] * 0.7, "alta": B_sub["alta"] * 0.7}
+        otros[banda][i] = B_sub[banda][i]
+        assert np.allclose(fidac(x, otros["baja"], otros["alta"], ORDEN), y)
+
+        # Si cambio el de este sub-DAC, sí cambia
+        este = {"baja": B_sub["baja"].copy(), "alta": B_sub["alta"].copy()}
+        este[banda][i] = 0.7 * B_sub[banda][i]
+        assert not np.allclose(fidac(x, este["baja"], este["alta"], ORDEN), y)
+
+        print(f"  x[{m:2d}] -> sub-DAC {i} de la banda {banda}: OK")
+
+        if m < 2:
+            plt.plot(eje_turnos(y), y, label=f"x[{m}] = 1: sub-DAC {i} de la banda {banda}")
+
+    plt.xlim(0, 5)
+    plt.xlabel("tiempo [turnos]")
+    plt.ylabel("amplitud")
+    plt.title("Un 1 en x[0] y en x[1]: mismo turno, distinta banda")
+    plt.legend()
+    plt.grid(True)
+
+
+def prueba_3_ancho_de_banda():
+    print("\n=== 3. Efecto del ancho de banda en el pulso de un sub-DAC ===")
     x_banda = np.zeros(6)
     x_banda[0] = 1                      # lo convierte el sub-DAC 0
     escalon = np.repeat(x_banda, TURNO)
@@ -126,8 +169,8 @@ def prueba_2_ancho_de_banda():
     plt.grid(True)
 
 
-def prueba_3_enviado_vs_convertido():
-    print("\n=== 3. Enviado vs convertido (una banda) ===")
+def prueba_4_enviado_vs_convertido():
+    print("\n=== 4. Enviado vs convertido (una banda) ===")
     x_banda = np.random.default_rng(1).uniform(-0.5, 0.5, 24)
     escalones = np.repeat(x_banda, TURNO)
 
@@ -150,8 +193,8 @@ def prueba_3_enviado_vs_convertido():
     plt.grid(True)
 
 
-def prueba_4_orden_2_vs_4():
-    print("\n=== 4. Orden 2 vs orden 4 ===")
+def prueba_5_orden_2_vs_4():
+    print("\n=== 5. Orden 2 vs orden 4 ===")
 
     # Enviado vs convertido con los dos órdenes
     x_banda = np.random.default_rng(1).uniform(-0.5, 0.5, 24)
@@ -197,8 +240,8 @@ def prueba_4_orden_2_vs_4():
     plt.grid(True)
 
 
-def prueba_5_offset():
-    print("\n=== 5. Offset con entrada nula ===")
+def prueba_6_offset():
+    print("\n=== 6. Offset con entrada nula ===")
     offset_sub = sortear_offsets(LSB, semilla=3)
 
     # Una banda: 4 vueltas de los 8 sub-DACs sin señal
@@ -247,9 +290,10 @@ def prueba_5_offset():
 
 
 if __name__ == "__main__":
-    prueba_1_respuesta_sub_dacs()
-    prueba_2_ancho_de_banda()
-    prueba_3_enviado_vs_convertido()
-    prueba_4_orden_2_vs_4()
-    prueba_5_offset()
+    prueba_1_impulso_tidac()
+    prueba_2_impulso_fidac()
+    prueba_3_ancho_de_banda()
+    prueba_4_enviado_vs_convertido()
+    prueba_5_orden_2_vs_4()
+    prueba_6_offset()
     plt.show()

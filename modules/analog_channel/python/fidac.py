@@ -10,18 +10,28 @@ cada muestra de 72 GS/s. El turno de cada sub-DAC dura 1/36 GHz, que en la
 grilla fina son 8 puntos.
 
 Funciones
-    tidac    : TI-DAC de una banda, con sus 8 sub-DACs
-    mixer    : mezclador de la banda alta (LO de 18 GHz)
-    diplexor : filtra cada banda y las suma
-    fidac    : cadena completa, devuelve la salida analógica en la grilla fina
-    cal_adc  : ADC de calibración, toma 1 de cada 4 puntos para volver a 72 GS/s
+    tidac        : TI-DAC de una banda, con sus 8 sub-DACs
+    mixer        : mezclador de la banda alta (LO de 18 GHz)
+    diplexor     : filtra cada banda y las suma
+    fidac        : cadena completa, devuelve la salida analógica en la grilla fina
+    submuestrear : toma 1 de cada 4 puntos para volver a 72 GS/s
 
 Para sortear los parámetros de los sub-DACs
     sortear_anchos_de_banda : 8 anchos de banda alrededor del nominal
     sortear_offsets         : 8 offsets
 
-Las no idealidades de los sub-DACs que están acá son el ancho de banda y el
-offset. La cuantización, el ruido, la ganancia y el skew los agrega Misael.
+Implementado
+    - S/P de pares e impares, los dos TI-DACs, el mezclador y el diplexor.
+    - En cada sub-DAC: el escalón de su turno (ZOH rectangular) y el filtro.
+    - Ancho de banda y offset de cada sub-DAC.
+    - Fase y fuga del LO.
+
+Falta
+    - Cuantización y saturación, ruido, ganancia y skew de cada sub-DAC (Misael).
+    - Conectar el ADC de calibración de verdad (submuestreo, jitter, front-end),
+      que está en modules/cal_adc. Acá submuestrear() solo vuelve a 72 GS/s.
+    - Del MATLAB no están: los drivers de cada banda, el armónico del LO
+      (gamma en mixer.m) y los flancos del ZOH (zero_order_hold.m).
 """
 
 import numpy as np
@@ -60,6 +70,9 @@ def tidac(x_banda, B_sub, orden, offset_sub=None):
     y = np.zeros(largo)
 
     for i in range(N_SUB):
+        # Todavía no: cuantización y saturación y ruido (van antes del escalón),
+        # ganancia y skew (van en el filtro). Los agrega Misael.
+
         # El sub-DAC i convierte las muestras i, i+8, i+16, ...
         # Cada una, con el offset del sub-DAC sumado, queda como un escalón
         # que dura su turno (como en dac.m, el offset entra antes del ZOH).
@@ -155,10 +168,11 @@ def fidac(x, B_sub_baja, B_sub_alta, orden, offset_baja=None, offset_alta=None,
     return diplexor(y_baja, y_alta, orden_diplexor)
 
 
-def cal_adc(y_fino, fase=0):
+def submuestrear(y_fino, fase=0):
     """
-    ADC de calibración: toma 1 de cada 4 puntos de la grilla fina para volver
-    a 72 GS/s.
+    Toma 1 de cada 4 puntos de la grilla fina para volver a 72 GS/s, como
+    subsampler.m. Es un ADC ideal a 72 GS/s: el ADC de calibración de verdad
+    está en modules/cal_adc y todavía no está conectado.
 
     Entradas
         y_fino : señal en la grilla fina
