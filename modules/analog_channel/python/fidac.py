@@ -19,15 +19,19 @@ Funciones
 Para sortear los parámetros de los sub-DACs
     sortear_anchos_de_banda : 8 anchos de banda alrededor del nominal
     sortear_offsets         : 8 offsets
+    sortear_ganancias       : 8 errores de ganancia
+    sortear_skews           : 8 skews
 
 Implementado
     - S/P de pares e impares, los dos TI-DACs, el mezclador y el diplexor.
     - En cada sub-DAC: el escalón de su turno (ZOH rectangular) y el filtro.
     - Ancho de banda y offset de cada sub-DAC.
+    - Ganancia, skew (Lagrange de 4 taps) y ruido gaussiano de cada sub-DAC,
+      opcionales: por defecto no cambian nada.
     - Fase y fuga del LO.
 
 Falta
-    - Cuantización y saturación, ruido, ganancia y skew de cada sub-DAC (Misael).
+    - Cuantización y saturación de cada sub-DAC.
     - Conectar el ADC de calibración de verdad (submuestreo, jitter, front-end),
       que está en modules/cal_adc. Acá submuestrear() solo vuelve a 72 GS/s.
     - Del MATLAB no están: los drivers de cada banda, el armónico del LO
@@ -48,7 +52,26 @@ F_BORDE = FS / 4       # 18 GHz, borde entre las dos bandas
 F_TOPE = FS / 2        # 36 GHz, tope de la banda alta
 
 
-def tidac(x_banda, B_sub, orden, offset_sub=None):
+def retardo_lagrange(y, tau):
+    """
+    Retarda y un tau fraccional de punto fino (0 <= tau < 1) con un filtro de
+    Lagrange de 4 taps. Los taps se calculan para un retardo 1 + tau, que cae
+    en el tramo central del interpolador (el más preciso), y después se
+    adelanta 1 punto, así el retardo neto es tau (con tau = 0 no cambia nada).
+    """
+    D = 1 + tau
+    h = np.ones(4)
+    for k in range(4):
+        for j in range(4):
+            if j != k:
+                h[k] *= (D - j) / (k - j)
+    # Se agrega un 0 al final y se descarta la primera salida (adelanta 1 punto):
+    # y_ret[n] = h0*y[n+1] + h1*y[n] + h2*y[n-1] + h3*y[n-2]
+    return signal.lfilter(h, 1, np.append(y, 0))[1:]
+
+
+def tidac(x_banda, B_sub, orden, offset_sub=None, ganancia_sub=None,
+          skew_sub=None, sigma_ruido=0.0, semilla_ruido=0):
     """
     TI-DAC de una banda: 8 sub-DACs que se turnan para convertir las muestras.
 
@@ -57,33 +80,54 @@ def tidac(x_banda, B_sub, orden, offset_sub=None):
         B_sub : ancho de banda de cada sub-DAC [Hz], 8 valores
         orden : orden del Butterworth de los sub-DACs
         offset_sub : offset de cada sub-DAC, 8 valores (si no se pasa, cero)
+        ganancia_sub : error de ganancia G de cada sub-DAC, 8 valores; la salida
+            del filtro se multiplica por (1 + G) (si no se pasa, cero)
+        skew_sub : retardo de cada sub-DAC en puntos de la grilla fina, 8 valores
+            con 0 <= tau < 1 (si no se pasa, cero)
+        sigma_ruido : desvío del ruido gaussiano que se suma a cada muestra
+            antes del escalón (cero: sin ruido)
+        semilla_ruido : semilla del ruido
     Salida
         y : salida de la banda en la grilla fina, de largo len(x_banda) * 8
     """
     if offset_sub is None:
         offset_sub = np.zeros(N_SUB)
-    if len(B_sub) != N_SUB or len(offset_sub) != N_SUB:
-        raise ValueError(f"B_sub y offset_sub tienen que tener {N_SUB} valores")
+    if ganancia_sub is None:
+        ganancia_sub = np.zeros(N_SUB)
+    if skew_sub is None:
+        skew_sub = np.zeros(N_SUB)
+    if any(len(v) != N_SUB for v in (B_sub, offset_sub, ganancia_sub, skew_sub)):
+        raise ValueError(f"B_sub, offset_sub, ganancia_sub y skew_sub tienen que tener {N_SUB} valores")
+    if np.any(np.asarray(skew_sub) < 0) or np.any(np.asarray(skew_sub) >= 1):
+        raise ValueError("skew_sub tiene que estar en [0, 1) puntos finos")
 
     turno = N_BANDAS * OS          # puntos finos que dura el turno de un sub-DAC
     largo = len(x_banda) * turno
     y = np.zeros(largo)
 
+    # Ruido independiente por muestra (la muestra m entra al sub-DAC m % 8)
+    ruido = np.zeros(len(x_banda))
+    if sigma_ruido > 0:
+        ruido = np.random.default_rng(semilla_ruido).normal(0, sigma_ruido, len(x_banda))
+
     for i in range(N_SUB):
-        # Todavía no: cuantización y saturación y ruido (van antes del escalón),
-        # ganancia y skew (van en el filtro). Los agrega Misael.
+        # Pendiente: cuantización y saturación (van antes del escalón).
 
         # El sub-DAC i convierte las muestras i, i+8, i+16, ...
-        # Cada una, con el offset del sub-DAC sumado, queda como un escalón
-        # que dura su turno (como en dac.m, el offset entra antes del ZOH).
+        # Muestra + offset + ruido, sostenida un turno (como en dac.m, antes del ZOH).
         escalones = np.zeros(largo)
         for m in range(i, len(x_banda), N_SUB):
             inicio = m * turno
-            escalones[inicio:inicio + turno] = x_banda[m] + offset_sub[i]
+            escalones[inicio:inicio + turno] = x_banda[m] + offset_sub[i] + ruido[m]
 
         # Filtro del sub-DAC, con su propio ancho de banda
         b, a = signal.butter(orden, B_sub[i], fs=FS_FINO)
         salida_sub_dac = signal.lfilter(b, a, escalones)
+
+        # Ganancia y skew del sub-DAC, sobre la salida del filtro
+        salida_sub_dac = salida_sub_dac * (1 + ganancia_sub[i])
+        if skew_sub[i] != 0:
+            salida_sub_dac = retardo_lagrange(salida_sub_dac, skew_sub[i])
 
         # Se suma a la salida del TI-DAC
         y = y + salida_sub_dac
@@ -136,7 +180,9 @@ def diplexor(y_baja, y_alta, orden=2):
 
 
 def fidac(x, B_sub_baja, B_sub_alta, orden, offset_baja=None, offset_alta=None,
-          orden_diplexor=2, fase_lo=0.0, fuga_lo=0.0):
+          orden_diplexor=2, fase_lo=0.0, fuga_lo=0.0,
+          ganancia_baja=None, ganancia_alta=None, skew_baja=None, skew_alta=None,
+          sigma_ruido=0.0, semilla_ruido=0):
     """
     FI-DAC completo: reparte x en las dos bandas, pasa cada una por su TI-DAC,
     sube la banda alta con el mezclador y las junta en el diplexor.
@@ -151,6 +197,12 @@ def fidac(x, B_sub_baja, B_sub_alta, orden, offset_baja=None, offset_alta=None,
         orden_diplexor : orden de los filtros del diplexor
         fase_lo : fase del LO [rad]
         fuga_lo : fuga del LO
+        ganancia_baja, ganancia_alta : error de ganancia de los 8 sub-DACs de
+            cada banda (si no se pasa, cero)
+        skew_baja, skew_alta : skew de los 8 sub-DACs de cada banda, en puntos
+            finos, 0 <= tau < 1 (si no se pasa, cero)
+        sigma_ruido : desvío del ruido gaussiano de entrada de los sub-DACs
+        semilla_ruido : semilla del ruido (la banda alta usa semilla + 1)
     Salida
         y : salida analógica en la grilla fina, de largo len(x) * 4
     """
@@ -161,8 +213,10 @@ def fidac(x, B_sub_baja, B_sub_alta, orden, offset_baja=None, offset_alta=None,
     banda_baja = x[0::2]
     banda_alta = x[1::2]
 
-    y_baja = tidac(banda_baja, B_sub_baja, orden, offset_baja)
-    y_alta = tidac(banda_alta, B_sub_alta, orden, offset_alta)
+    y_baja = tidac(banda_baja, B_sub_baja, orden, offset_baja, ganancia_baja,
+                   skew_baja, sigma_ruido, semilla_ruido)
+    y_alta = tidac(banda_alta, B_sub_alta, orden, offset_alta, ganancia_alta,
+                   skew_alta, sigma_ruido, semilla_ruido + 1)
     y_alta = mixer(y_alta, fase_lo, fuga_lo)
 
     return diplexor(y_baja, y_alta, orden_diplexor)
@@ -212,6 +266,37 @@ def sortear_offsets(maximo, semilla):
     """
     rng = np.random.default_rng(semilla)
     return rng.uniform(-maximo, maximo, N_SUB)
+
+
+def sortear_ganancias(gain_mis, semilla):
+    """
+    Sortea el error de ganancia G de los 8 sub-DACs de una banda, gaussiano de
+    media cero y desvío gain_mis (como Gmis = gain_mis * randn de dac.m).
+    La salida de cada sub-DAC se multiplica por (1 + G).
+
+    Entradas
+        gain_mis : desvío de la ganancia (0.05 es 5 %)
+        semilla : semilla del generador de números aleatorios
+    Salida
+        ganancia_sub : 8 errores de ganancia
+    """
+    rng = np.random.default_rng(semilla)
+    return rng.normal(0, gain_mis, N_SUB)
+
+
+def sortear_skews(time_skew, semilla):
+    """
+    Sortea el skew de los 8 sub-DACs de una banda, uniforme entre 0 y time_skew
+    (como Tskew = time_skew * rand de dac.m).
+
+    Entradas
+        time_skew : skew máximo en puntos de la grilla fina (menor que 1)
+        semilla : semilla del generador de números aleatorios
+    Salida
+        skew_sub : 8 skews
+    """
+    rng = np.random.default_rng(semilla)
+    return rng.uniform(0, time_skew, N_SUB)
 
 
 if __name__ == "__main__":
