@@ -10,7 +10,10 @@ cada muestra de 72 GS/s. El turno de cada sub-DAC dura 1/36 GHz, que en la
 grilla fina son 8 puntos.
 
 Funciones
-    tidac        : TI-DAC de una banda, con sus 8 sub-DACs
+    cuantizar     : satura y cuantiza las muestras, como quant_and_sat.m
+    fir_pasabajos : FIR de N taps de un Butterworth pasabajos, como low_pass_filter.m
+    fir_pasaaltos : FIR de N taps de un Butterworth pasaaltos, como high_pass_filter.m
+    tidac         : TI-DAC de una banda, con sus 8 sub-DACs
     mixer        : mezclador de la banda alta (LO de 18 GHz)
     diplexor     : filtra cada banda y las suma
     fidac        : cadena completa, devuelve la salida analógica en la grilla fina
@@ -25,13 +28,18 @@ Para sortear los parámetros de los sub-DACs
 Implementado
     - S/P de pares e impares, los dos TI-DACs, el mezclador y el diplexor.
     - En cada sub-DAC: el escalón de su turno (ZOH rectangular) y el filtro.
+    - Todos los filtros (sub-DACs y diplexor) son FIR de n_taps coeficientes
+      (256 por defecto, como el MATLAB), sacados de la respuesta al impulso del
+      Butterworth analógico (invarianza al impulso).
     - Ancho de banda y offset de cada sub-DAC.
     - Ganancia, skew (Lagrange de 4 taps) y ruido gaussiano de cada sub-DAC,
       opcionales: por defecto no cambian nada.
-    - Fase y fuga del LO.
+    - Cuantización y saturación de los sub-DACs, opcional: por defecto no
+      cuantiza.
+    - Referencia del LO: arranca 7 puntos finos antes que el primer escalón,
+      como en el MATLAB (ver ARRANQUE_ESCALON).
 
 Falta
-    - Cuantización y saturación de cada sub-DAC.
     - Conectar el ADC de calibración de verdad (submuestreo, jitter, front-end),
       que está en modules/cal_adc. Acá submuestrear() solo vuelve a 72 GS/s.
     - Del MATLAB no están: los drivers de cada banda, el armónico del LO
@@ -50,6 +58,15 @@ N_SUB = 8              # sub-DACs por banda
 F_LO = 18e9            # LO de la banda alta
 F_BORDE = FS / 4       # 18 GHz, borde entre las dos bandas
 F_TOPE = FS / 2        # 36 GHz, tope de la banda alta
+N_TAPS = 256           # taps de cada filtro FIR, como en el MATLAB
+
+# En el MATLAB el escalón de cada muestra arranca un turno menos un punto fino
+# después del origen del LO: 15 puntos con los turnos de 16 de
+# zero_order_hold.m, 7 con los turnos de 8 de la versión de 2 bandas. Acá el
+# escalón arranca en el punto 0, así que el LO se corre esos mismos 7 puntos
+# para que la banda alta salga con la misma fase que en el MATLAB. Sin esto, la
+# salida no coincide con la del MATLAB: la banda alta sale girada 157.5 grados.
+ARRANQUE_ESCALON = 7
 
 
 def retardo_lagrange(y, tau):
@@ -70,8 +87,89 @@ def retardo_lagrange(y, tau):
     return signal.lfilter(h, 1, np.append(y, 0))[1:]
 
 
+def cuantizar(x, bits, rango=1.0):
+    """
+    Satura y cuantiza como quant_and_sat.m: recorta la señal a ±rango/2 y la
+    redondea al múltiplo de LSB = rango / 2^bits más cercano. Hay dos
+    diferencias con el MATLAB:
+      - la salida queda en las mismas unidades que la entrada (el MATLAB la
+        pasa a ±1);
+      - el código más alto es 2^(bits-1) - 1, como en un DAC de verdad (el
+        MATLAB deja llegar a 2^(bits-1), un nivel de más).
+
+    Entradas
+        x : muestras
+        bits : bits del sub-DAC (si es None, no cuantiza)
+        rango : rango de entrada, de -rango/2 a +rango/2
+    Salida
+        xq : muestras cuantizadas
+    """
+    x = np.asarray(x, dtype=float)
+    if bits is None:
+        return x
+    lsb = rango / 2 ** bits
+    codigo = np.clip(np.round(x / lsb), -2 ** (bits - 1), 2 ** (bits - 1) - 1)
+    return codigo * lsb
+
+
+def _polos_y_residuos(orden, btype):
+    """
+    Polos y residuos del Butterworth analógico normalizado (corte en 1 rad/s).
+    Se trabaja normalizado para que los coeficientes no sean números enormes.
+    """
+    b, a = signal.butter(orden, 1.0, btype=btype, analog=True)
+    r, p, _ = signal.residue(b, a)
+    return r, p
+
+
+def fir_pasabajos(fc, orden, n_taps=N_TAPS):
+    """
+    FIR de un Butterworth pasabajos analógico, como low_pass_filter.m: se toma
+    la respuesta al impulso analógica en los puntos de la grilla fina y se
+    multiplica por el paso (invarianza al impulso). Igual que el MATLAB, el
+    primer coeficiente es el de t = 1 punto fino.
+
+    Entradas
+        fc : frecuencia de corte [Hz]
+        orden : orden del Butterworth
+        n_taps : cantidad de taps del FIR
+    Salida
+        h : coeficientes del FIR, n_taps valores
+    """
+    r, p = _polos_y_residuos(orden, "lowpass")
+    wc_t = 2 * np.pi * fc * (np.arange(n_taps) + 1) / FS_FINO    # wc·t, normalizado
+    return 2 * np.pi * fc / FS_FINO * np.real(np.exp(np.outer(wc_t, p)) @ r)
+
+
+def fir_pasaaltos(fc, orden, n_taps=N_TAPS):
+    """
+    FIR de un Butterworth pasaaltos analógico, como high_pass_filter.m. El
+    pasaaltos es un impulso menos una cola que se va apagando. La cola se toma
+    desde t = 0 y el impulso se ajusta para que la ganancia en continua dé
+    exactamente cero (en el MATLAB: h(1) = h(1) + sum(B)).
+
+    Entradas
+        fc : frecuencia de corte [Hz]
+        orden : orden del Butterworth
+        n_taps : cantidad de taps del FIR
+    Salida
+        h : coeficientes del FIR, n_taps valores
+    """
+    r, p = _polos_y_residuos(orden, "highpass")
+    wc_t = 2 * np.pi * fc * np.arange(n_taps) / FS_FINO
+    h = 2 * np.pi * fc / FS_FINO * np.real(np.exp(np.outer(wc_t, p)) @ r)
+    h[0] -= np.sum(h)
+    return h
+
+
+def filtrar_fir(x, h):
+    """Pasa x por el FIR h; es lo mismo que signal.lfilter(h, 1, x), pero más rápido."""
+    return signal.oaconvolve(x, h)[:len(x)]
+
+
 def tidac(x_banda, B_sub, orden, offset_sub=None, ganancia_sub=None,
-          skew_sub=None, sigma_ruido=0.0, semilla_ruido=0):
+          skew_sub=None, sigma_ruido=0.0, semilla_ruido=0, bits=None, rango=1.0,
+          n_taps=N_TAPS):
     """
     TI-DAC de una banda: 8 sub-DACs que se turnan para convertir las muestras.
 
@@ -87,6 +185,9 @@ def tidac(x_banda, B_sub, orden, offset_sub=None, ganancia_sub=None,
         sigma_ruido : desvío del ruido gaussiano que se suma a cada muestra
             antes del escalón (cero: sin ruido)
         semilla_ruido : semilla del ruido
+        bits : bits de los sub-DACs (None: no cuantiza)
+        rango : rango de entrada de los sub-DACs, de -rango/2 a +rango/2
+        n_taps : taps del FIR de cada sub-DAC
     Salida
         y : salida de la banda en la grilla fina, de largo len(x_banda) * 8
     """
@@ -110,19 +211,21 @@ def tidac(x_banda, B_sub, orden, offset_sub=None, ganancia_sub=None,
     if sigma_ruido > 0:
         ruido = np.random.default_rng(semilla_ruido).normal(0, sigma_ruido, len(x_banda))
 
-    for i in range(N_SUB):
-        # Pendiente: cuantización y saturación (van antes del escalón).
+    # Cuantización y saturación. Va primero, antes de sumar offset y ruido, como
+    # en dac.m. Los 8 sub-DACs tienen los mismos bits, así que se hace una vez.
+    x_cuant = cuantizar(x_banda, bits, rango)
 
+    for i in range(N_SUB):
         # El sub-DAC i convierte las muestras i, i+8, i+16, ...
-        # Muestra + offset + ruido, sostenida un turno (como en dac.m, antes del ZOH).
+        # Muestra cuantizada + offset + ruido, sostenida un turno (como en dac.m,
+        # antes del ZOH).
         escalones = np.zeros(largo)
         for m in range(i, len(x_banda), N_SUB):
             inicio = m * turno
-            escalones[inicio:inicio + turno] = x_banda[m] + offset_sub[i] + ruido[m]
+            escalones[inicio:inicio + turno] = x_cuant[m] + offset_sub[i] + ruido[m]
 
-        # Filtro del sub-DAC, con su propio ancho de banda
-        b, a = signal.butter(orden, B_sub[i], fs=FS_FINO)
-        salida_sub_dac = signal.lfilter(b, a, escalones)
+        # Filtro del sub-DAC, con su propio ancho de banda: FIR de n_taps
+        salida_sub_dac = filtrar_fir(escalones, fir_pasabajos(B_sub[i], orden, n_taps))
 
         # Ganancia y skew del sub-DAC, sobre la salida del filtro
         salida_sub_dac = salida_sub_dac * (1 + ganancia_sub[i])
@@ -135,54 +238,51 @@ def tidac(x_banda, B_sub, orden, offset_sub=None, ganancia_sub=None,
     return y
 
 
-def mixer(x_fino, fase=0.0, fuga=0.0):
+def mixer(x_fino):
     """
-    Mezclador de la banda alta. Multiplica por 2*cos(2*pi*F_LO*t + fase), igual
-    que mixer.m. La fuga del LO se suma antes de multiplicar, así que sale como
-    un tono en 18 GHz.
+    Mezclador de la banda alta. Multiplica por 2*cos(2*pi*F_LO*t), igual que
+    mixer.m, con t contado desde ARRANQUE_ESCALON puntos finos antes del
+    primer escalón, como en el MATLAB.
 
     Entradas
         x_fino : señal en la grilla fina
-        fase : fase del LO [rad]
-        fuga : fuga del LO
     Salida
         y : señal mezclada, mismo largo que x_fino
     """
     n = np.arange(len(x_fino))
-    lo = 2 * np.cos(2 * np.pi * F_LO / FS_FINO * n + fase)
-    return (x_fino + fuga) * lo
+    lo = 2 * np.cos(2 * np.pi * F_LO / FS_FINO * (n + ARRANQUE_ESCALON))
+    return x_fino * lo
 
 
-def diplexor(y_baja, y_alta, orden=2):
+def diplexor(y_baja, y_alta, orden=2, n_taps=N_TAPS):
     """
     Junta las dos bandas, como combiner1.m. La banda baja pasa por un pasabajos
     en 18 GHz. La alta pasa por un pasabajos en 36 GHz y un pasaaltos en 18 GHz,
-    que es el que saca la copia de abajo que deja el mezclador.
+    que es el que saca la copia de abajo que deja el mezclador. Los tres son
+    FIR de n_taps.
 
     Entradas
         y_baja : salida de la banda baja, en la grilla fina
         y_alta : salida de la banda alta ya mezclada, en la grilla fina
         orden : orden de los filtros (2 en el MATLAB)
+        n_taps : taps de cada FIR
     Salida
         y : suma de las dos bandas filtradas
     """
     # Banda baja
-    b, a = signal.butter(orden, F_BORDE, fs=FS_FINO)
-    baja = signal.lfilter(b, a, y_baja)
+    baja = filtrar_fir(y_baja, fir_pasabajos(F_BORDE, orden, n_taps))
 
     # Banda alta
-    b, a = signal.butter(orden, F_TOPE, fs=FS_FINO)
-    alta = signal.lfilter(b, a, y_alta)
-    b, a = signal.butter(orden, F_BORDE, btype="highpass", fs=FS_FINO)
-    alta = signal.lfilter(b, a, alta)
+    alta = filtrar_fir(y_alta, fir_pasabajos(F_TOPE, orden, n_taps))
+    alta = filtrar_fir(alta, fir_pasaaltos(F_BORDE, orden, n_taps))
 
     return baja + alta
 
 
 def fidac(x, B_sub_baja, B_sub_alta, orden, offset_baja=None, offset_alta=None,
-          orden_diplexor=2, fase_lo=0.0, fuga_lo=0.0,
+          orden_diplexor=2,
           ganancia_baja=None, ganancia_alta=None, skew_baja=None, skew_alta=None,
-          sigma_ruido=0.0, semilla_ruido=0):
+          sigma_ruido=0.0, semilla_ruido=0, bits=None, rango=1.0, n_taps=N_TAPS):
     """
     FI-DAC completo: reparte x en las dos bandas, pasa cada una por su TI-DAC,
     sube la banda alta con el mezclador y las junta en el diplexor.
@@ -195,14 +295,15 @@ def fidac(x, B_sub_baja, B_sub_alta, orden, offset_baja=None, offset_alta=None,
         offset_baja : offset de los 8 sub-DACs de la banda baja (si no se pasa, cero)
         offset_alta : offset de los 8 sub-DACs de la banda alta (si no se pasa, cero)
         orden_diplexor : orden de los filtros del diplexor
-        fase_lo : fase del LO [rad]
-        fuga_lo : fuga del LO
         ganancia_baja, ganancia_alta : error de ganancia de los 8 sub-DACs de
             cada banda (si no se pasa, cero)
         skew_baja, skew_alta : skew de los 8 sub-DACs de cada banda, en puntos
             finos, 0 <= tau < 1 (si no se pasa, cero)
         sigma_ruido : desvío del ruido gaussiano de entrada de los sub-DACs
         semilla_ruido : semilla del ruido (la banda alta usa semilla + 1)
+        bits : bits de los sub-DACs (None: no cuantiza)
+        rango : rango de entrada de los sub-DACs, de -rango/2 a +rango/2
+        n_taps : taps de cada filtro FIR (sub-DACs y diplexor)
     Salida
         y : salida analógica en la grilla fina, de largo len(x) * 4
     """
@@ -214,12 +315,12 @@ def fidac(x, B_sub_baja, B_sub_alta, orden, offset_baja=None, offset_alta=None,
     banda_alta = x[1::2]
 
     y_baja = tidac(banda_baja, B_sub_baja, orden, offset_baja, ganancia_baja,
-                   skew_baja, sigma_ruido, semilla_ruido)
+                   skew_baja, sigma_ruido, semilla_ruido, bits, rango, n_taps)
     y_alta = tidac(banda_alta, B_sub_alta, orden, offset_alta, ganancia_alta,
-                   skew_alta, sigma_ruido, semilla_ruido + 1)
-    y_alta = mixer(y_alta, fase_lo, fuga_lo)
+                   skew_alta, sigma_ruido, semilla_ruido + 1, bits, rango, n_taps)
+    y_alta = mixer(y_alta)
 
-    return diplexor(y_baja, y_alta, orden_diplexor)
+    return diplexor(y_baja, y_alta, orden_diplexor, n_taps)
 
 
 def submuestrear(y_fino, fase=0):
