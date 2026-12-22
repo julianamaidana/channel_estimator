@@ -10,6 +10,7 @@ cada muestra de 72 GS/s. El turno de cada sub-DAC dura 1/36 GHz, que en la
 grilla fina son 8 puntos.
 
 Funciones
+    retardar      : retarda una señal un número cualquiera de puntos finos
     cuantizar     : satura y cuantiza las muestras, como quant_and_sat.m
     fir_pasabajos : FIR de N taps de un Butterworth pasabajos, como low_pass_filter.m
     fir_pasaaltos : FIR de N taps de un Butterworth pasaaltos, como high_pass_filter.m
@@ -36,6 +37,9 @@ Implementado
       opcionales: por defecto no cambian nada.
     - Cuantización y saturación de los sub-DACs, opcional: por defecto no
       cuantiza.
+    - Retardo entre bandas (diferencia de camino analógico), opcional: se
+      aplica después del mezclador y antes del diplexor. No es el skew de los
+      sub-DACs: es un único valor por banda y puede ser de cualquier tamaño.
     - Referencia del LO: arranca 7 puntos finos antes que el primer escalón,
       como en el MATLAB (ver ARRANQUE_ESCALON).
 
@@ -85,6 +89,28 @@ def retardo_lagrange(y, tau):
     # Se agrega un 0 al final y se descarta la primera salida (adelanta 1 punto):
     # y_ret[n] = h0*y[n+1] + h1*y[n] + h2*y[n-1] + h3*y[n-2]
     return signal.lfilter(h, 1, np.append(y, 0))[1:]
+
+
+def retardar(y, d):
+    """
+    Retarda y en d puntos finos, con d >= 0 y no necesariamente entero. La parte
+    entera corre la señal agregando ceros al principio (el largo no cambia); la
+    fraccional usa retardo_lagrange.
+
+    Entradas
+        y : señal en la grilla fina
+        d : retardo en puntos finos (1 punto fino = 3.47 ps)
+    Salida
+        y_ret : señal retardada, mismo largo que y
+    """
+    if d < 0:
+        raise ValueError("d tiene que ser mayor o igual que cero")
+    entero = int(np.floor(d))
+    fraccion = d - entero
+    y_ret = np.concatenate((np.zeros(entero), y))[:len(y)]
+    if fraccion != 0:
+        y_ret = retardo_lagrange(y_ret, fraccion)
+    return y_ret
 
 
 def cuantizar(x, bits, rango=1.0):
@@ -282,7 +308,8 @@ def diplexor(y_baja, y_alta, orden=2, n_taps=N_TAPS):
 def fidac(x, B_sub_baja, B_sub_alta, orden, offset_baja=None, offset_alta=None,
           orden_diplexor=2,
           ganancia_baja=None, ganancia_alta=None, skew_baja=None, skew_alta=None,
-          sigma_ruido=0.0, semilla_ruido=0, bits=None, rango=1.0, n_taps=N_TAPS):
+          sigma_ruido=0.0, semilla_ruido=0, bits=None, rango=1.0, n_taps=N_TAPS,
+          retardo_bandas=0.0):
     """
     FI-DAC completo: reparte x en las dos bandas, pasa cada una por su TI-DAC,
     sube la banda alta con el mezclador y las junta en el diplexor.
@@ -304,6 +331,12 @@ def fidac(x, B_sub_baja, B_sub_alta, orden, offset_baja=None, offset_alta=None,
         bits : bits de los sub-DACs (None: no cuantiza)
         rango : rango de entrada de los sub-DACs, de -rango/2 a +rango/2
         n_taps : taps de cada filtro FIR (sub-DACs y diplexor)
+        retardo_bandas : diferencia de camino analógico entre las dos bandas, en
+            puntos finos (1 punto fino = 3.47 ps). Si es positivo se retrasa la
+            banda alta; si es negativo, la baja. Es un único valor por banda y
+            puede ser de cualquier tamaño (no es el skew, que es por sub-DAC y
+            menor que 1 punto fino). Se aplica después del mezclador, antes del
+            diplexor. Con 0 no cambia nada.
     Salida
         y : salida analógica en la grilla fina, de largo len(x) * 4
     """
@@ -319,6 +352,12 @@ def fidac(x, B_sub_baja, B_sub_alta, orden, offset_baja=None, offset_alta=None,
     y_alta = tidac(banda_alta, B_sub_alta, orden, offset_alta, ganancia_alta,
                    skew_alta, sigma_ruido, semilla_ruido + 1, bits, rango, n_taps)
     y_alta = mixer(y_alta)
+
+    # Retardo entre bandas, después del mezclador y antes del diplexor
+    if retardo_bandas > 0:
+        y_alta = retardar(y_alta, retardo_bandas)
+    elif retardo_bandas < 0:
+        y_baja = retardar(y_baja, -retardo_bandas)
 
     return diplexor(y_baja, y_alta, orden_diplexor, n_taps)
 
