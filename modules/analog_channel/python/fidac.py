@@ -38,12 +38,16 @@ Implementado
       cuantiza.
     - Referencia del LO: arranca 7 puntos finos antes que el primer escalón,
       como en el MATLAB (ver ARRANQUE_ESCALON).
+    - Defectos del LO, como mixer.m: fase (phi), término cúbico que agrega el
+      armónico de 54 GHz (gamma) y continua a la entrada del mezclador
+      (alpha). Además, error de amplitud del LO, que mixer.m no tiene. Todos
+      opcionales: por defecto no cambian nada.
 
 Falta
     - Conectar el ADC de calibración de verdad (submuestreo, jitter, front-end),
       que está en modules/cal_adc. Acá submuestrear() solo vuelve a 72 GS/s.
-    - Del MATLAB no están: los drivers de cada banda, el armónico del LO
-      (gamma en mixer.m) y los flancos del ZOH (zero_order_hold.m).
+    - Del MATLAB no están: los drivers de cada banda y los flancos del ZOH
+      (zero_order_hold.m).
 """
 
 import numpy as np
@@ -238,20 +242,33 @@ def tidac(x_banda, B_sub, orden, offset_sub=None, ganancia_sub=None,
     return y
 
 
-def mixer(x_fino):
+def mixer(x_fino, fase=0.0, amplitud=0.0, armonico=0.0, continua=0.0):
     """
-    Mezclador de la banda alta. Multiplica por 2*cos(2*pi*F_LO*t), igual que
-    mixer.m, con t contado desde ARRANQUE_ESCALON puntos finos antes del
-    primer escalón, como en el MATLAB.
+    Mezclador de la banda alta, como mixer.m:
+
+        lo1 = 2*(1 + amplitud)*cos(2*pi*F_LO*t + fase)
+        lo  = lo1 + armonico*lo1**3
+        y   = (x + continua)*lo
+
+    con t contado desde ARRANQUE_ESCALON puntos finos antes del primer
+    escalón, como en el MATLAB. Con los cuatro defectos en cero queda
+    y = x*2*cos(2*pi*F_LO*t).
 
     Entradas
         x_fino : señal en la grilla fina
+        fase : fase del LO [rad] (phi en mixer.m)
+        amplitud : error relativo de amplitud del LO (mixer.m no lo tiene)
+        armonico : peso del término cúbico del LO (gamma en mixer.m); agrega
+            el armónico de 54 GHz y copias en 54 ± f
+        continua : continua a la entrada del mezclador (alpha en mixer.m); sale
+            como un tono de 18 GHz
     Salida
         y : señal mezclada, mismo largo que x_fino
     """
     n = np.arange(len(x_fino))
-    lo = 2 * np.cos(2 * np.pi * F_LO / FS_FINO * (n + ARRANQUE_ESCALON))
-    return x_fino * lo
+    lo1 = 2 * (1 + amplitud) * np.cos(2 * np.pi * F_LO / FS_FINO * (n + ARRANQUE_ESCALON) + fase)
+    lo = lo1 + armonico * lo1 ** 3
+    return (x_fino + continua) * lo
 
 
 def diplexor(y_baja, y_alta, orden=2, n_taps=N_TAPS):
@@ -280,7 +297,8 @@ def diplexor(y_baja, y_alta, orden=2, n_taps=N_TAPS):
 
 
 def fidac(x, B_sub_baja, B_sub_alta, orden, offset_baja=None, offset_alta=None,
-          orden_diplexor=2,
+          orden_diplexor=2, fase_lo=0.0, amplitud_lo=0.0, armonico_lo=0.0,
+          continua_mezclador=0.0,
           ganancia_baja=None, ganancia_alta=None, skew_baja=None, skew_alta=None,
           sigma_ruido=0.0, semilla_ruido=0, bits=None, rango=1.0, n_taps=N_TAPS):
     """
@@ -295,6 +313,10 @@ def fidac(x, B_sub_baja, B_sub_alta, orden, offset_baja=None, offset_alta=None,
         offset_baja : offset de los 8 sub-DACs de la banda baja (si no se pasa, cero)
         offset_alta : offset de los 8 sub-DACs de la banda alta (si no se pasa, cero)
         orden_diplexor : orden de los filtros del diplexor
+        fase_lo : fase del LO [rad] (phi en mixer.m)
+        amplitud_lo : error relativo de amplitud del LO (0: 2*cos justo)
+        armonico_lo : peso del término cúbico del LO (gamma en mixer.m)
+        continua_mezclador : continua a la entrada del mezclador (alpha en mixer.m)
         ganancia_baja, ganancia_alta : error de ganancia de los 8 sub-DACs de
             cada banda (si no se pasa, cero)
         skew_baja, skew_alta : skew de los 8 sub-DACs de cada banda, en puntos
@@ -318,7 +340,7 @@ def fidac(x, B_sub_baja, B_sub_alta, orden, offset_baja=None, offset_alta=None,
                    skew_baja, sigma_ruido, semilla_ruido, bits, rango, n_taps)
     y_alta = tidac(banda_alta, B_sub_alta, orden, offset_alta, ganancia_alta,
                    skew_alta, sigma_ruido, semilla_ruido + 1, bits, rango, n_taps)
-    y_alta = mixer(y_alta)
+    y_alta = mixer(y_alta, fase_lo, amplitud_lo, armonico_lo, continua_mezclador)
 
     return diplexor(y_baja, y_alta, orden_diplexor, n_taps)
 

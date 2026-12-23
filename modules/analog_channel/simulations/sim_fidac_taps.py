@@ -41,6 +41,8 @@ Pruebas
        FI-DAC con ningún L.
     7. Ruido y cuantización: no alargan la respuesta, ponen el piso.
     8. Qué mueve L de verdad: el criterio (bits) y el orden de los filtros.
+    9. Defectos del LO: fase, amplitud, armónico y fuga. No suman taps; la
+       fuga la copia la constante por kernel.
 
 Uso
     python sim_fidac_taps.py            corre las pruebas y muestra los gráficos
@@ -80,7 +82,7 @@ CRITERIOS = {"ENOB 7": criterio_db(7), "8 bits": criterio_db(8), "12 bits": crit
 
 
 # ---------------------------------------------------------------------------
-# Distorsiones (todas las que tiene fidac.py), con semillas fijas
+# Distorsiones de los sub-DACs, con semillas fijas (las del LO, más abajo)
 # ---------------------------------------------------------------------------
 def anchos_de_banda(desajuste):
     """Ancho de banda de cada sub-DAC, sorteado en ±desajuste (0.15 es ±15 %)."""
@@ -118,6 +120,19 @@ def todas_las_distorsiones(fuerte=False):
     if fuerte:
         return {**anchos_de_banda(0.25), **ganancias(0.10), **skews(0.9), **offsets(2 * LSB)}
     return {**anchos_de_banda(0.15), **ganancias(0.05), **skews(0.2), **offsets(LSB)}
+
+
+def defectos_del_lo():
+    """
+    Los defectos del LO de mixer() en fidac.py:
+        fase 0.3 rad               (Bonetti 2025 la sortea entre 0 y 2π)
+        amplitud 5 %
+        armónico 0.01              (término cúbico; solo da unos -34 dB de error)
+        fuga 0.1                   (20 dB de aislación LO-RF, Bonetti 2025)
+    La fuga entra como continua_mezclador: (x + c)·LO deja c·LO, un tono de
+    18 GHz que sale aunque la entrada sea cero.
+    """
+    return dict(fase_lo=0.3, amplitud_lo=0.05, armonico_lo=0.01, continua_mezclador=0.1)
 
 
 # ---------------------------------------------------------------------------
@@ -180,14 +195,14 @@ def senal_al_azar():
     return np.random.default_rng(21).uniform(-0.5, 0.5, N_AZAR)
 
 
-def error_fir_db(x, r, L, n_kernels=N_POS):
+def error_fir_db(x, r, L, n_kernels=N_POS, constante=True):
     """
     Ajusta por mínimos cuadrados un FIR que copia r a partir de x:
 
         r[n] ≈ h[p,0]·x[n+1] + h[p,1]·x[n] + ... + h[p,L-1]·x[n-L+2] + c[p]
 
     con p = n mod n_kernels (n_kernels listas de coeficientes que se turnan) y
-    una constante c[p] por kernel, para el offset. Arranca en
+    una constante c[p] por kernel, para el offset (constante=False la saca). Arranca en
     x[n+1] por lo mismo que el método 1: la impar sale en el turno de la par.
 
     Devuelve el error que queda en la peor de las 16 posiciones, en dB
@@ -197,7 +212,7 @@ def error_fir_db(x, r, L, n_kernels=N_POS):
     peor = -np.inf
     for p in range(n_kernels):
         q = n[n % n_kernels == p]
-        columnas = [x[q + 1 - k] for k in range(L)] + [np.ones(len(q))]
+        columnas = [x[q + 1 - k] for k in range(L)] + ([np.ones(len(q))] if constante else [])
         X = np.stack(columnas, axis=1)
         h, *_ = np.linalg.lstsq(X, r[q], rcond=None)
         error = r[q] - X @ h
@@ -511,6 +526,78 @@ def prueba_8_que_mueve_L():
     return fig
 
 
+def prueba_9_defectos_del_lo():
+    print("\n=== 9. Defectos del LO: cuántos taps suman (método 2, 16 kernels) ===")
+    x = senal_al_azar()
+    base = todas_las_distorsiones()
+    lo = defectos_del_lo()
+    casos = [("todas las distorsiones", {}),
+             (f"+ fase del LO {lo['fase_lo']} rad", {"fase_lo": lo["fase_lo"]}),
+             ("+ fase del LO π/2", {"fase_lo": np.pi / 2}),
+             (f"+ amplitud del LO {lo['amplitud_lo']:.0%}", {"amplitud_lo": lo["amplitud_lo"]}),
+             (f"+ armónico del LO {lo['armonico_lo']}", {"armonico_lo": lo["armonico_lo"]}),
+             (f"+ fuga del LO {lo['continua_mezclador']} (20 dB)", {"continua_mezclador": lo["continua_mezclador"]}),
+             ("+ los cuatro juntos", lo)]
+    curvas = {nombre: curva_de_error(x, pasar_por_fidac(x, {**base, **extra})) for nombre, extra in casos}
+
+    # Cada defecto se suma solo a todas las distorsiones (no se van acumulando)
+    L_base = {k: primer_L_bajo(curvas["todas las distorsiones"], c) for k, c in CRITERIOS.items()}
+    print(f"  {'':36s}" + "".join(f"{k:>9s}" for k in CRITERIOS))
+    for nombre, curva in curvas.items():
+        Ls = {k: primer_L_bajo(curva, c) for k, c in CRITERIOS.items()}
+        print(f"  {nombre:36s}" + "".join(f"{L:>9d}" for L in Ls.values()))
+        # ±1 tap es lo que se mueve el cruce del umbral (pasa para los dos lados)
+        assert all(Ls[k] - L_base[k] <= 1 for k in CRITERIOS)
+    print("  ningún defecto del LO suma más de 1 tap: OK")
+
+    # La fuga es un tono de 18 GHz que sale aunque x sea cero. Los taps no la
+    # pueden copiar (multiplican a x): la copia la constante de cada kernel,
+    # igual que al offset. Sin offset, para ver solo la fuga.
+    sin_offset = {k: v for k, v in base.items() if not k.startswith("offset")}
+    L = 15
+    fuga = {}
+    print(f"  fuga del LO con L = {L}, sin offset:")
+    for c in (0.01, lo["continua_mezclador"]):
+        r = pasar_por_fidac(x, {**sin_offset, "continua_mezclador": c})
+        fuga[c] = (error_fir_db(x, r, L), error_fir_db(x, r, L, constante=False))
+        print(f"    fuga {c:4}: con la constante {fuga[c][0]:6.1f} dB, sin la constante {fuga[c][1]:6.1f} dB")
+    assert all(con < CRITERIOS["12 bits"] for con, _ in fuga.values())      # con la constante se copia entera
+    assert all(sin > -35 for _, sin in fuga.values())                        # sin la constante, se traba
+    print("  la fuga la copia la constante por kernel, no los taps: OK")
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 4.6), gridspec_kw=dict(width_ratios=(2, 1)))
+    tonos = plt.cm.Blues(np.linspace(0.35, 0.95, len(curvas) - 2))
+    for (nombre, curva), color in zip(curvas.items(), [GRIS] + list(tonos) + [NARANJA]):
+        ax1.plot(range(1, L_MAX + 1), curva, "o-", color=color, markersize=3, label=nombre)
+    lineas_de_criterio(ax1, x_texto=0.7)
+    ax1.set_xlim(0.5, L_MAX + 0.5)
+    ax1.set_ylim(-110, 5)
+    ax1.set_xlabel("L: taps de cada kernel")
+    ax1.set_ylabel("lo que el FIR no copia [dB]")
+    ax1.set_title("Los defectos del LO no alargan el FIR: las curvas se pisan")
+    ax1.legend(loc="upper right", fontsize="small")
+    ax1.grid(True, alpha=0.3)
+
+    niveles = list(fuga)
+    pos = np.arange(len(niveles))
+    ancho = 0.35
+    ax2.bar(pos - ancho / 2, [fuga[c][1] for c in niveles], ancho, color=NARANJA, label="sin la constante")
+    ax2.bar(pos + ancho / 2, [fuga[c][0] for c in niveles], ancho, color=AZUL, label="con la constante")
+    for i, c in enumerate(niveles):
+        ax2.text(i - ancho / 2, fuga[c][1] - 2, f"{fuga[c][1]:.0f}", ha="center", va="top", fontsize="small")
+        ax2.text(i + ancho / 2, fuga[c][0] - 2, f"{fuga[c][0]:.0f}", ha="center", va="top", fontsize="small")
+    ax2.set_xticks(pos)
+    ax2.set_xticklabels([f"fuga {c}\n({-20 * np.log10(c):.0f} dB)" for c in niveles])
+    ax2.set_ylim(-140, 5)
+    ax2.axhline(0, color="black", linewidth=0.6)
+    ax2.set_ylabel("lo que el FIR no copia [dB]")
+    ax2.set_title(f"La fuga la copia la constante (L = {L})")
+    ax2.legend(loc="lower center", ncol=2, fontsize="small")
+    ax2.grid(True, axis="y", alpha=0.3)
+    fig.tight_layout()
+    return fig
+
+
 def resumen():
     """Tabla final: L con cada criterio, sin y con distorsiones (método 2)."""
     print("\n=== Resumen: taps por kernel (16 kernels, método 2) ===")
@@ -532,6 +619,7 @@ if __name__ == "__main__":
         "fidac_taps_6_kernels": prueba_6_kernels(),
         "fidac_taps_7_ruido": prueba_7_ruido_y_cuantizacion(),
         "fidac_taps_8_que_mueve": prueba_8_que_mueve_L(),
+        "fidac_taps_9_lo": prueba_9_defectos_del_lo(),
     }
     resumen()
 
